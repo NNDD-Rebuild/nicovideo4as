@@ -7,6 +7,8 @@ import flash.events.IOErrorEvent;
 import flash.events.ProgressEvent;
 import flash.events.SecurityErrorEvent;
 import flash.filesystem.File;
+import flash.filesystem.FileMode;
+import flash.filesystem.FileStream;
 import flash.net.URLRequest;
 import flash.net.URLStream;
 import flash.utils.ByteArray;
@@ -54,8 +56,9 @@ public class DmsHlsDownloader extends EventDispatcher {
 
     /**
      * 取得の途中で再生するための FLV のデータを受け取る関数。null可。
-     * function(data: ByteArray, seconds: Number, duration: Number): void
-     *   data: 前回の続き(呼び出しの後で消去する), seconds: ここまでの長さ(秒), duration: 動画全体の長さ(秒)
+     * function(data: ByteArray, seconds: Number, isLast: Boolean): void
+     *   data: 前回の続き(呼び出しの後で消去する), seconds: ここまでの時刻(秒), isLast: 動画の終わりまで渡したか
+     * 初めは動画の先頭から渡す。restartFlv() を呼ぶと、その位置から渡し直す。
      * FLV にできない形式の動画では呼ばれない。
      */
     public var flvCallback: Function = null;
@@ -67,18 +70,28 @@ public class DmsHlsDownloader extends EventDispatcher {
     }
 
     // トラック(0: 映像, 1: 音声)ごとの情報
-    // {url, keyUrl, key, iv, sequence, initUrl, init, segments, duration}
+    // {url, keyUrl, key, iv, sequence, initUrl, init, segments, duration, durations}
     private var _tracks:        Array = [];
 
-    private var _jobs:          Array = [];  // 書き込む順に並べたセグメント {track, index, url}
-    private var _nextLoadIdx:   int = 0;
-    private var _nextWriteIdx:  int = 0;
+    private var _jobs:          Array = [];  // 再生する順に並べたセグメント {track, index, url, isStarted, isDone}
+    private var _nextLoadIdx:   int = 0;     // ここから後ろを先に取得し、無くなったら先頭に戻る
+    private var _queue:         Array = [];  // 取得を始めたが処理が終わっていない _jobs の番号。この順に処理する
+    private var _doneCount:     int = 0;
     private var _streams:       Dictionary = new Dictionary();  // 取得中の URLStream
     private var _buffers:       Dictionary = new Dictionary();  // _jobs の番号 -> 取得済みの ByteArray
 
     private var _partFile:      File;
     private var _muxer:         IMp4Muxer;
+    private var _isMp4Discarded: Boolean = false;
+    private var _isCompleted:   Boolean = false;
+
+    // FLV
+    private var _inits:         Array = [];
     private var _flvMuxer:      FlvMuxer;
+    private var _nextFlvIdx:    int = 0;     // 次に FLV にする _jobs の番号
+    private var _cacheFile:     File;        // 復号済みのセグメント。シークのたびに途中から FLV を作り直すために置く
+    private var _cache:         FileStream;
+    private var _cacheSize:     Number = 0;
     private var _decryptor:     AesCbcDecryptor;
     private var _decrypted:     ByteArray;
     private var _timeoutId:     uint = 0;
@@ -89,6 +102,7 @@ public class DmsHlsDownloader extends EventDispatcher {
         _outputPath = saveDir.nativePath + "\\" + fileName + ".mp4";
         // 途中のファイルを完成した動画と間違えないように、終わるまで別の名前にする
         _partFile = new File(_outputPath + ".part");
+        _cacheFile = new File(_outputPath + ".cache");
 
         fetch(masterUrl, function(data: ByteArray): void {
             parseMaster(toText(data), masterUrl);
@@ -101,23 +115,68 @@ public class DmsHlsDownloader extends EventDispatcher {
         if (_isFinished) {
             return;
         }
-        log("中止しました");
+        if (!_isCompleted) log("中止しました");
         finish();
-        deletePartFile();
+        deleteFile(_partFile);
     }
 
     /**
-     * MP4 の書き出しをやめて、FLV のデータだけを最後まで flvCallback へ渡す。
+     * MP4 の書き出しをやめて、FLV のデータだけを flvCallback へ渡す。
      * 再生を FLV で始めた後は MP4 を使わないので、処理とディスクの使用を減らすために呼ぶ。
      * このときも最後まで取得すると COMPLETE を通知するが、outputPath のファイルはできない。
+     * COMPLETE の後も restartFlv() を使えるように取得済みのデータを残すので、使い終わったら cancel() を呼ぶ。
      */
     public function discardMp4(): void {
         if (_flvMuxer == null || _muxer == null) {
             return;
         }
+        _isMp4Discarded = true;
         _muxer.close();
         _muxer = null;
-        deletePartFile();
+        deleteFile(_partFile);
+    }
+
+    /**
+     * 指定した時刻を含むセグメントから、FLV のデータを新しく渡し直す。取得していなければ、そこから先を優先して取得する。
+     * 残りの部分は、終わりまで取得した後に先頭へ戻って取得する。discardMp4() の後でだけ使える。
+     *
+     * @return FLV のデータが始まる時刻(秒)。使えないときは負の値
+     */
+    public function restartFlv(seconds: Number): Number {
+        if (_isFinished || !_isMp4Discarded) {
+            return -1;
+        }
+        var index: int = 0;
+        var startTime: Number = 0;
+        var durations: Array = _tracks[0].durations;
+        while (index < durations.length - 1 && startTime + durations[index] <= seconds) {
+            startTime += durations[index++];
+        }
+        for (var i: int = 0; i < _jobs.length; i++) {
+            if (_jobs[i].track == 0 && _jobs[i].index == index) {
+                break;
+            }
+        }
+        _nextFlvIdx = i;
+        _flvMuxer = new FlvMuxer(_inits, duration);
+
+        // 取得中のものはやめて、新しい位置から取得し直す
+        closeStreams();
+        for each (var idx: int in _queue) {
+            _jobs[idx].isStarted = false;
+        }
+        _queue = [];
+        _decryptor = null;
+        _decrypted = null;
+        _nextLoadIdx = i;
+        loadSegments();
+        scheduleProcess();
+        return startTime;
+    }
+
+    /** 動画全体の長さ(秒) */
+    public function get duration(): Number {
+        return (_tracks.length > 0) ? _tracks[0].duration : 0;
     }
 
     // ---- プレイリスト・鍵・初期化セグメント ----
@@ -183,6 +242,7 @@ public class DmsHlsDownloader extends EventDispatcher {
         track.segments = [];
         track.sequence = 0;
         track.duration = 0;
+        track.durations = [];
         for each (var rawLine: String in text.split(/\r?\n/)) {
             var line: String = trim(rawLine);
             var match: Array = /URI="([^"]+)"/.exec(line);
@@ -192,7 +252,8 @@ public class DmsHlsDownloader extends EventDispatcher {
             if (line.indexOf("#EXT-X-MEDIA-SEQUENCE:") == 0) {
                 track.sequence = parseInt(line.substring(line.indexOf(":") + 1));
             } else if (line.indexOf("#EXTINF:") == 0) {
-                track.duration += parseFloat(line.substring(line.indexOf(":") + 1));
+                track.durations.push(parseFloat(line.substring(line.indexOf(":") + 1)));
+                track.duration += track.durations[track.durations.length - 1];
             } else if (line.indexOf("#EXT-X-KEY") == 0) {
                 if (line.indexOf("METHOD=NONE") >= 0) {
                     continue;
@@ -221,10 +282,9 @@ public class DmsHlsDownloader extends EventDispatcher {
     // ---- セグメントの取得 ----
 
     private function startSegments(): void {
-        var inits: Array = [];
         var maxLength: int = 0;
         for each (var track: Object in _tracks) {
-            inits.push(track.init);
+            _inits.push(track.init);
             maxLength = Math.max(maxLength, track.segments.length);
         }
         for (var i: int = 0; i < maxLength; i++) {
@@ -234,13 +294,16 @@ public class DmsHlsDownloader extends EventDispatcher {
                 }
             }
         }
-        _muxer = (ffmpeg != null) ? new FfmpegMuxer(ffmpeg, _partFile, inits) : new Mp4Muxer(_partFile, inits);
+        _muxer = (ffmpeg != null) ? new FfmpegMuxer(ffmpeg, _partFile, _inits) : new Mp4Muxer(_partFile, _inits);
         log("結合方法: " + (ffmpeg != null ? ffmpeg.nativePath : "標準"));
         if (flvCallback != null) {
             try {
-                _flvMuxer = new FlvMuxer(inits, _tracks[0].duration);
+                _flvMuxer = new FlvMuxer(_inits, duration);
+                _cache = new FileStream();
+                _cache.open(_cacheFile, FileMode.UPDATE);
             } catch (e: Error) {
-                log("取得の途中では再生できない形式です: " + e.message);
+                log("取得の途中では再生できません: " + e.message);
+                _flvMuxer = null;
             }
         }
         log("セグメントの取得開始: " + _jobs.length);
@@ -253,18 +316,35 @@ public class DmsHlsDownloader extends EventDispatcher {
         for (var stream: Object in _streams) {
             activeCount++;
         }
-        while (activeCount < MAX_PARALLEL && _nextLoadIdx < _jobs.length &&
-               _nextLoadIdx - _nextWriteIdx < MAX_BUFFERED) {
-            loadSegment(_nextLoadIdx++);
+        while (activeCount < MAX_PARALLEL && _queue.length < MAX_BUFFERED) {
+            var idx: int = findNextJob();
+            if (idx < 0) {
+                return;
+            }
+            loadSegment(idx);
             activeCount++;
         }
     }
 
+    /** 次に取得するセグメントの番号。残っていなければ -1 */
+    private function findNextJob(): int {
+        for (var i: int = 0; i < _jobs.length; i++) {
+            var idx: int = (_nextLoadIdx + i) % _jobs.length;
+            if (!_jobs[idx].isStarted) {
+                _nextLoadIdx = idx;
+                return idx;
+            }
+        }
+        return -1;
+    }
+
     private function loadSegment(jobIdx: int): void {
+        _jobs[jobIdx].isStarted = true;
+        _queue.push(jobIdx);
         fetch(_jobs[jobIdx].url, function(data: ByteArray): void {
             _buffers[jobIdx] = data;
             loadSegments();
-            if (jobIdx == _nextWriteIdx) scheduleProcess();
+            if (jobIdx == _queue[0]) scheduleProcess();
         });
     }
 
@@ -280,12 +360,23 @@ public class DmsHlsDownloader extends EventDispatcher {
     private function process(): void {
         _timeoutId = 0;
         var limit: int = getTimer() + DECRYPT_TIME;
-        while (_nextWriteIdx < _jobs.length) {
-            var data: ByteArray = _buffers[_nextWriteIdx];
+        while (true) {
+            if (getTimer() >= limit) {
+                scheduleProcess();
+                return;
+            }
+            if (sendNextFlv()) {
+                continue;
+            }
+            if (_queue.length == 0) {
+                break;
+            }
+            var jobIdx: int = _queue[0];
+            var data: ByteArray = _buffers[jobIdx];
             if (data == null) {
                 return; // 取得が終わると、また呼ばれる
             }
-            var job: Object = _jobs[_nextWriteIdx];
+            var job: Object = _jobs[jobIdx];
             var track: Object = _tracks[job.track];
             if (track.key != null) {
                 if (_decryptor == null) {
@@ -307,18 +398,22 @@ public class DmsHlsDownloader extends EventDispatcher {
                 _decrypted = null;
             }
             if (_muxer != null) _muxer.addSegment(job.track, data);
-            if (_flvMuxer != null) sendFlv(_flvMuxer.addSegment(job.track, data));
+            if (_flvMuxer != null) writeCache(job, data);
             data.clear();
-            delete _buffers[_nextWriteIdx];
-            dispatchEvent(new ProgressEvent(PROGRESS, false, false, _nextWriteIdx, _jobs.length));
+            delete _buffers[jobIdx];
+            job.isDone = true;
+            _queue.shift();
+            loadSegments();
+            dispatchEvent(new ProgressEvent(PROGRESS, false, false, _doneCount++, _jobs.length));
             if (_isFinished) {
                 return; // PROGRESS を受け取った側が cancel() を呼んだ
             }
-            _nextWriteIdx++;
-            loadSegments();
         }
 
-        if (_flvMuxer != null) sendFlv(_flvMuxer.finish());
+        if (_isCompleted) {
+            return;
+        }
+        _isCompleted = true;
         if (_muxer == null) {
             onFinished();
             return;
@@ -328,11 +423,30 @@ public class DmsHlsDownloader extends EventDispatcher {
         });
     }
 
-    private function sendFlv(data: ByteArray): void {
-        if (data.length > 0 && flvCallback != null) {
-            flvCallback(data, _flvMuxer.seconds, _tracks[0].duration);
+    private function writeCache(job: Object, data: ByteArray): void {
+        job.cachePosition = _cacheSize;
+        job.cacheLength = data.length;
+        _cache.position = _cacheSize;
+        _cache.writeBytes(data);
+        _cacheSize += data.length;
+    }
+
+    /** 次のセグメントを FLV にして渡す。まだ取得していないか、終わりまで渡していれば false */
+    private function sendNextFlv(): Boolean {
+        if (_flvMuxer == null || _nextFlvIdx >= _jobs.length || !_jobs[_nextFlvIdx].isDone) {
+            return false;
         }
+        var job: Object = _jobs[_nextFlvIdx++];
+        var segment: ByteArray = new ByteArray();
+        _cache.position = job.cachePosition;
+        _cache.readBytes(segment, 0, job.cacheLength);
+        var isLast: Boolean = _nextFlvIdx == _jobs.length;
+        var data: ByteArray = _flvMuxer.addSegment(job.track, segment);
+        if (isLast) data.writeBytes(_flvMuxer.finish());
+        segment.clear();
+        if (flvCallback != null) flvCallback(data, _flvMuxer.seconds, isLast);
         data.clear();
+        return true;
     }
 
     /** 復号したデータの末尾にある、暗号化のためのパディング(PKCS#7)を取り除く */
@@ -356,7 +470,7 @@ public class DmsHlsDownloader extends EventDispatcher {
 
     private function onFinished(): void {
         log("完了: " + _tracks[0].segments.length + " セグメント");
-        finish();
+        if (!_isMp4Discarded) finish();
         dispatchEvent(new Event(COMPLETE));
     }
 
@@ -370,6 +484,21 @@ public class DmsHlsDownloader extends EventDispatcher {
     private function finish(): void {
         _isFinished = true;
         clearTimeout(_timeoutId);
+        closeStreams();
+        _decrypted = null;
+        if (_muxer != null) {
+            _muxer.close();
+            _muxer = null;
+        }
+        _flvMuxer = null;
+        if (_cache != null) {
+            _cache.close();
+            _cache = null;
+            deleteFile(_cacheFile);
+        }
+    }
+
+    private function closeStreams(): void {
         for (var stream: Object in _streams) {
             try {
                 URLStream(stream).close();
@@ -377,17 +506,11 @@ public class DmsHlsDownloader extends EventDispatcher {
         }
         _streams = new Dictionary();
         _buffers = new Dictionary();
-        _decrypted = null;
-        if (_muxer != null) {
-            _muxer.close();
-            _muxer = null;
-        }
-        _flvMuxer = null;
     }
 
-    private function deletePartFile(): void {
+    private function deleteFile(file: File): void {
         try {
-            if (_partFile.exists) _partFile.deleteFile();
+            if (file.exists) file.deleteFile();
         } catch (e: Error) {
             log("途中のファイルを削除できませんでした: " + e.message);
         }
@@ -398,7 +521,7 @@ public class DmsHlsDownloader extends EventDispatcher {
             return;
         }
         finish();
-        deletePartFile();
+        deleteFile(_partFile);
         dispatchEvent(new ErrorEvent(ERROR, false, false, msg));
     }
 
@@ -422,13 +545,14 @@ public class DmsHlsDownloader extends EventDispatcher {
         var stream: URLStream = new URLStream();
         _streams[stream] = true;
         stream.addEventListener(Event.COMPLETE, function(e: Event): void {
-            if (_isFinished) return;
+            if (_streams[stream] == null) return; // 途中でやめた
             var data: ByteArray = new ByteArray();
             stream.readBytes(data);
             delete _streams[stream];
             guard(onLoaded, data);
         });
         var onError: Function = function(e: ErrorEvent): void {
+            if (_streams[stream] == null) return;
             fail("取得失敗 " + url.substring(0, 80) + ": " + e.text);
         };
         stream.addEventListener(IOErrorEvent.IO_ERROR, onError);

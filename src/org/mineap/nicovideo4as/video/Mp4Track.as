@@ -14,6 +14,9 @@ internal class Mp4Track {
      */
     public var sampleHandler: Function = null;
 
+    /** 途中のセグメントから読み始めるときに true にする。sampleHandler に渡す時刻が、動画の先頭からの時刻になる */
+    public var isPartial: Boolean = false;
+
     private var _init: ByteArray;
     private var _trak: Object;
     private var _timescale: uint;
@@ -159,6 +162,7 @@ internal class Mp4Track {
     /** 前のセグメントの終わりと次の開始時刻がずれているときは、最後のサンプルの長さで合わせる */
     private function adjustLastDuration(startTime: Number): void {
         if (_durations.length == 0) {
+            if (isPartial) _duration = startTime;
             return;
         }
         var duration: Number = _durations[_durations.length - 1] + startTime - _duration;

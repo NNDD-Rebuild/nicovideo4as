@@ -6,7 +6,7 @@ import flash.utils.ByteArray;
  * 映像と音声に分かれた断片化 MP4 (CMAF) を、FLV のデータに変換する。再圧縮はしない。
  *
  * MP4 は最後に書く索引がそろうまで再生できないが、FLV は届いた分から再生できる。
- * 取得の途中で再生を始めるために使う。
+ * 取得の途中で再生を始めるために使う。途中のセグメントから始めてもよく、時刻は動画の先頭からの時刻になる。
  */
 internal class FlvMuxer {
 
@@ -36,6 +36,7 @@ internal class FlvMuxer {
         for (var i: int = 0; i < inits.length; i++) {
             var track: Mp4Track = new Mp4Track(inits[i]);
             track.sampleHandler = createSampleHandler(i);
+            track.isPartial = true;
             _tracks.push(track);
             _queues.push([]);
         }
