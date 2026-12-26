@@ -8,6 +8,12 @@ import flash.utils.ByteArray;
  */
 internal class Mp4Track {
 
+    /**
+     * サンプルを1つ読み取るたびに呼ぶ関数。null可。時刻の単位は秒。
+     * function(data: ByteArray, position: uint, size: uint, time: Number, offset: Number, isSync: Boolean): void
+     */
+    public var sampleHandler: Function = null;
+
     private var _init: ByteArray;
     private var _trak: Object;
     private var _timescale: uint;
@@ -127,10 +133,15 @@ internal class Mp4Track {
                 var size: uint = (flags & 0x200) ? data.readUnsignedInt() : defaultSize;
                 var sampleFlags: uint = (flags & 0x400) ? data.readUnsignedInt() : defaultFlags;
                 if (i == 0 && hasFirstFlags) sampleFlags = firstFlags;
+                var offset: int = (flags & 0x800) ? data.readInt() : 0;
+                var isSync: Boolean = (sampleFlags & 0x10000) == 0;
                 _durations.push(duration);
                 _sizes.push(size);
-                _offsets.push((flags & 0x800) ? data.readInt() : 0);
-                if ((sampleFlags & 0x10000) == 0) _syncSamples.push(_sizes.length);
+                _offsets.push(offset);
+                if (isSync) _syncSamples.push(_sizes.length);
+                if (sampleHandler != null) {
+                    sampleHandler(data, dataPosition + total, size, (_duration - _editMediaTime) / _timescale, offset / _timescale, isSync);
+                }
                 _duration += duration;
                 total += size;
             }
