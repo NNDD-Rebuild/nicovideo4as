@@ -8,6 +8,9 @@ package org.mineap.nicovideo4as {
     import flash.events.SecurityErrorEvent;
     import flash.net.URLLoader;
     import flash.net.URLRequest;
+    import flash.net.URLRequestHeader;
+
+    import org.mineap.nicovideo4as.loader.MyListGroupLoader;
 
     /**
      * マイリストの一覧を取得します
@@ -17,18 +20,6 @@ package org.mineap.nicovideo4as {
      */
     [Deprecated(replacement="org.mineap.nicovideo4as.loader.MyListLoader")]
     public class MyListLoader extends EventDispatcher {
-
-        //<input type="hidden" name="csrf_token" value="66a938cdec2c49fbd87ff2a9ebf09a81f8c932c0">
-        private static const tokenPattern: RegExp = new RegExp("NicoAPI.token = '(.+)';");
-
-        //<option value="434361">おきに</option>
-        private static const myListPattern: RegExp = new RegExp("<option value=\"(\\d+)\"[^>]*>([^<]+)</option>", "ig");
-
-        private static const itemTypePattern: RegExp = new RegExp("<input type=\"hidden\" name=\"item_type\" value=\"(.+)\">", "ig");
-
-        private static const itemIdPattern: RegExp = new RegExp("<input type=\"hidden\" name=\"item_id\" value=\"(.+)\">", "ig");
-
-        public static const NICO_MYLIST_API_URL: String = "http://www.nicovideo.jp/mylist_add/video/";
 
         public static const GET_MYLISTGROUP_SUCCESS: String = "GetMyListGroupSuccess";
 
@@ -42,14 +33,19 @@ package org.mineap.nicovideo4as {
 
         /**
          * マイリストの一覧を取得します
-         * @param videoId
+         * @param videoId 旧APIで使っていた動画ID。現在は使いません
          *
          */
         public function getMyListGroup(videoId: String): void {
 
-            var url: String = NICO_MYLIST_API_URL + videoId;
-
-            var urlRequest: URLRequest = new URLRequest(url);
+            // 旧 www.nicovideo.jp/mylist_add/video/ は廃止されたため、nvapi から取得する
+            var urlRequest: URLRequest = new URLRequest(MyListGroupLoader.NICO_MYLIST_GROUP_API_URL);
+            urlRequest.requestHeaders = [
+                new URLRequestHeader("X-Frontend-Id", "6"),
+                new URLRequestHeader("X-Frontend-Version", "0"),
+                new URLRequestHeader("X-Niconico-Language", "ja-jp")
+            ];
+            Login.applySessionTo(urlRequest);
 
             this._loader.addEventListener(Event.COMPLETE, completeEventHandler);
             this._loader.addEventListener(IOErrorEvent.IO_ERROR, errorEventHandler);
@@ -119,83 +115,23 @@ package org.mineap.nicovideo4as {
         public function getMyLists(): Array {
             var myListArray: Array = new Array();
 
-            if (this._loader != null && this._loader.data != null) {
+            if (this._loader == null || this._loader.data == null) {
+                return myListArray;
+            }
 
-                var array: Array = myListPattern.exec(this._loader.data);
-
-                while (true) {
-                    if (array != null && array.length > 2) {
-                        myListArray.push(new Array(array[2], array[1]));
-
-                        array = myListPattern.exec(this._loader.data);
-                    } else {
-                        break;
+            try {
+                var json: Object = JSON.parse(String(this._loader.data));
+                if (json.data != null) {
+                    for each(var mylist: Object in json.data.mylists) {
+                        myListArray.push(new Array(String(mylist.name), String(mylist.id)));
                     }
                 }
-
+            } catch (error: Error) {
+                trace(error.getStackTrace());
             }
 
             return myListArray;
         }
-
-        /**
-         * Tokenを返します。存在しないときはnullです。
-         * @return
-         *
-         */
-        public function getToken(): String {
-
-            if (this._loader == null || this._loader.data == null) {
-                return null;
-            }
-
-            var array: Array = tokenPattern.exec(this._loader.data);
-            trace(array);
-            if (array != null && array.length > 1) {
-                return array[1];
-            } else {
-                return null;
-            }
-        }
-
-        /**
-         *
-         * @return
-         *
-         */
-        public function getItemId(): String {
-            if (this._loader == null || this._loader.data == null) {
-                return null;
-            }
-
-            var array: Array = itemIdPattern.exec(this._loader.data);
-            trace(array);
-            if (array != null && array.length > 1) {
-                return array[1];
-            } else {
-                return null;
-            }
-        }
-
-        /**
-         *
-         * @return
-         *
-         */
-        public function getItemType(): String {
-            if (this._loader == null || this._loader.data == null) {
-                return null;
-            }
-
-            var array: Array = itemTypePattern.exec(this._loader.data);
-            trace(array);
-            if (array != null && array.length > 1) {
-                return array[1];
-            } else {
-                return null;
-            }
-        }
-
 
     }
 }
