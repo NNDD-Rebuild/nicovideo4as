@@ -100,8 +100,9 @@ public class DmsHlsDownloader extends EventDispatcher {
         _saveDir       = saveDir;
         _outputPath    = saveDir.nativePath + "\\" + fileName + ".mp4";
 
-        _videoInitPath = saveDir.nativePath + "\\_dms_video_init.bin";
-        _audioInitPath = saveDir.nativePath + "\\_dms_audio_init.bin";
+        // 新しい ffmpeg は HLS のセグメントに使える拡張子を制限しているため、許可されている .m4s を使う
+        _videoInitPath = saveDir.nativePath + "\\_dms_video_init.m4s";
+        _audioInitPath = saveDir.nativePath + "\\_dms_audio_init.m4s";
         _videoKeyPath  = saveDir.nativePath + "\\_dms_video_key.bin";
         _audioKeyPath  = saveDir.nativePath + "\\_dms_audio_key.bin";
         _videoM3u8Path = saveDir.nativePath + "\\_dms_video.m3u8";
@@ -308,7 +309,7 @@ public class DmsHlsDownloader extends EventDispatcher {
             delete _pendingBuffers[_nextWriteIdx];
 
             var suffix: String = _downloadingVideo ? "_v" : "_a";
-            var segPath: String = _saveDir.nativePath + "\\_dms" + suffix + "_seg" + _nextWriteIdx + ".bin";
+            var segPath: String = _saveDir.nativePath + "\\_dms" + suffix + "_seg" + _nextWriteIdx + ".m4s";
             writeBytes(data, segPath);
 
             if (_downloadingVideo) _videoSegPaths.push(segPath);
@@ -354,7 +355,7 @@ public class DmsHlsDownloader extends EventDispatcher {
 
         var ffmpeg: File = findFfmpeg();
         if (ffmpeg == null) {
-            fail("ffmpegが見つかりません。インストール後にPATHへ追加してください。");
+            fail("ffmpegが見つかりません。");
             return;
         }
 
@@ -555,7 +556,14 @@ public class DmsHlsDownloader extends EventDispatcher {
 
     // ---- ffmpeg location ----
 
-    private static function findFfmpeg(): File {
+    /** アプリのデータフォルダ内の ffmpeg。アプリがインストールするときの保存先 */
+    public static function get installedFfmpeg(): File {
+        // app-storage: のままだと NativeProcess に渡せないことがあるため、実際のパスにする
+        return new File(File.applicationStorageDirectory.resolvePath("bin/ffmpeg.exe").nativePath);
+    }
+
+    /** ffmpeg を探す。無ければ null */
+    public static function findFfmpeg(): File {
         var candidates: Array = [
             "C:\\Program Files\\ffmpeg\\bin\\ffmpeg.exe",
             "C:\\Program Files (x86)\\ffmpeg\\bin\\ffmpeg.exe",
@@ -565,7 +573,9 @@ public class DmsHlsDownloader extends EventDispatcher {
         ];
         try {
             candidates.push(File.userDirectory.nativePath + "\\scoop\\shims\\ffmpeg.exe");
+            candidates.push(File.userDirectory.nativePath + "\\AppData\\Local\\Microsoft\\WinGet\\Links\\ffmpeg.exe");
         } catch (e: Error) {}
+        candidates.push(installedFfmpeg.nativePath);
 
         for each (var p: String in candidates) {
             var f: File = new File(p);
