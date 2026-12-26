@@ -66,7 +66,6 @@ internal class Mp4Track {
         var position: uint = 0;
         var hasFragment: Boolean = false;
         while (position + 8 <= data.length) {
-            // 末尾には暗号化のパディングが残っているため、moof と mdat 以外の不明なデータは終わりとみなす
             var box: Object = Mp4Box.read(data, position, data.length);
             if (box == null) {
                 break;

@@ -10,7 +10,7 @@ import flash.utils.ByteArray;
  *
  * セグメントの中身は addSegment() のたびにファイルへ書き、最後に finish() で索引(moov)を書く。
  */
-public class Mp4Muxer {
+public class Mp4Muxer implements IMp4Muxer {
 
     private static const MOVIE_TIMESCALE: uint = 1000;
 
@@ -44,7 +44,7 @@ public class Mp4Muxer {
         _tracks[trackIndex].addSegment(data, write);
     }
 
-    public function finish(): void {
+    public function finish(onFinished: Function): void {
         var mdatSize: Number = _position - _mdatPosition;
 
         var duration: Number = 0;
@@ -75,9 +75,9 @@ public class Mp4Muxer {
             _output.writeUnsignedInt(mdatSize % 4294967296);
         }
         _output.close();
+        onFinished(null);
     }
 
-    /** 途中でやめるときにファイルを閉じる */
     public function close(): void {
         _output.close();
     }

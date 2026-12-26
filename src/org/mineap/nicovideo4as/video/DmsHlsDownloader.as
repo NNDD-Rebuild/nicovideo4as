@@ -21,7 +21,7 @@ import flash.utils.setTimeout;
  *   master.m3u8 → 映像・音声の m3u8 → 鍵 → 初期化セグメント → セグメント
  *
  * セグメントは最大 MAX_PARALLEL 本を並列に取得し、先頭から順に復号(AesCbcDecryptor)して
- * MP4 へ書き込む(Mp4Muxer)。映像と音声を交互に並べるため、取得も交互に行う。
+ * MP4 へ書き込む(Mp4Muxer。ffmpeg を指定したときは FfmpegMuxer)。映像と音声を交互に並べるため、取得も交互に行う。
  *
  * Events dispatched:
  *   COMPLETE  - 完了、outputPath に MP4 が書かれた
@@ -49,6 +49,9 @@ public class DmsHlsDownloader extends EventDispatcher {
 
     public function get outputPath(): String { return _outputPath; }
 
+    /** 映像と音声の結合に使う ffmpeg。null なら ffmpeg を使わずに結合する */
+    public var ffmpeg: File = null;
+
     /** 外部からログ出力を受け取るコールバック。null可。 */
     public var logCallback: Function = null;
     private function log(msg: String): void {
@@ -66,7 +69,7 @@ public class DmsHlsDownloader extends EventDispatcher {
     private var _buffers:       Dictionary = new Dictionary();  // _jobs の番号 -> 取得済みの ByteArray
 
     private var _partFile:      File;
-    private var _muxer:         Mp4Muxer;
+    private var _muxer:         IMp4Muxer;
     private var _decryptor:     AesCbcDecryptor;
     private var _decrypted:     ByteArray;
     private var _timeoutId:     uint = 0;
@@ -205,7 +208,8 @@ public class DmsHlsDownloader extends EventDispatcher {
                 }
             }
         }
-        _muxer = new Mp4Muxer(_partFile, inits);
+        _muxer = (ffmpeg != null) ? new FfmpegMuxer(ffmpeg, _partFile, inits) : new Mp4Muxer(_partFile, inits);
+        log("結合方法: " + (ffmpeg != null ? ffmpeg.nativePath : "標準"));
         log("セグメントの取得開始: " + _jobs.length);
         loadSegments();
         scheduleProcess();
@@ -265,6 +269,7 @@ public class DmsHlsDownloader extends EventDispatcher {
                 }
                 data.clear();
                 data = _decrypted;
+                removePadding(data);
                 _decryptor = null;
                 _decrypted = null;
             }
@@ -279,7 +284,25 @@ public class DmsHlsDownloader extends EventDispatcher {
             loadSegments();
         }
 
-        _muxer.finish();
+        _muxer.finish(function(error: String): void {
+            guard(onMuxed, error);
+        });
+    }
+
+    /** 復号したデータの末尾にある、暗号化のためのパディング(PKCS#7)を取り除く */
+    private function removePadding(data: ByteArray): void {
+        var length: int = (data.length > 0) ? data[data.length - 1] : 0;
+        if (length < 1 || length > 16) {
+            throw new Error("セグメントの復号に失敗しました");
+        }
+        data.length -= length;
+    }
+
+    private function onMuxed(error: String): void {
+        if (error != null) {
+            fail(error);
+            return;
+        }
         _muxer = null;
         _partFile.moveTo(new File(_outputPath), true);
         log("完了: " + _outputPath);
