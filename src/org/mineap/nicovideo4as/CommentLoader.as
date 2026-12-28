@@ -480,6 +480,12 @@ package org.mineap.nicovideo4as {
         private function nvCommentComplete(event: Event): void {
             try {
                 var json: Object = JSON.parse((event.currentTarget as URLLoader).data);
+                if (json.data == null || json.data.threads == null) {
+                    // AIR は 4xx でも COMPLETE になることがある。コメント0件と区別するため、xml は null のままにする
+                    trace("nvComment error response (non-fatal): " + JSON.stringify(json.meta));
+                    dispatchEvent(new Event(COMMENT_GET_SUCCESS));
+                    return;
+                }
                 this._xml = convertNvCommentToXml(json);
                 this._commentAnalyzer = new CommentAnalyzer();
                 this._commentAnalyzer.analyzeJson(json);

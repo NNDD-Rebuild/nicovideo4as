@@ -8,7 +8,6 @@ package org.mineap.nicovideo4as.loader {
     import flash.net.URLLoader;
     import flash.net.URLRequest;
     import flash.net.URLRequestHeader;
-    import flash.net.URLVariables;
 
     import org.mineap.nicovideo4as.model.NicoRankingUrl;
 
@@ -43,12 +42,12 @@ package org.mineap.nicovideo4as.loader {
         public function getRanking(term: String, genre: String = "all", tag: String = null, pageCount: int = 1): void {
             var request: URLRequest;
             if (term === NicoRankingUrl.NEW_ARRIVAL) {
-                request = new URLRequest(NicoRankingUrl.getNicoRankingUrl(genre, term, tag, true));
-                var variables: URLVariables = new URLVariables();
+                // URLに「?」があると、AIRは request.data を「&」なしで連結してしまうため、page はURLに直接付ける
+                var url: String = NicoRankingUrl.getNicoRankingUrl(genre, term, tag, false);
                 if (pageCount > 1) {
-                    variables.page = pageCount;
+                    url += (url.charAt(url.length - 1) == "?" ? "" : "&") + "page=" + pageCount;
                 }
-                request.data = variables;
+                request = new URLRequest(url);
                 request.requestHeaders = [
                     new URLRequestHeader("X-Frontend-Id", "6"),
                     new URLRequestHeader("X-Frontend-Version", "0"),

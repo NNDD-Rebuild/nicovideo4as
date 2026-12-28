@@ -30,7 +30,6 @@ package org.mineap.nicovideo4as {
 
         private var _loginLoader: URLLoader;
         private var _loginRequest: URLRequest;
-        private var _logoutLoader: URLLoader;
         private var _loginChecker: LoginChecker;
         private var _isRetry: Boolean = false;
         private var _url: String = null;
@@ -56,11 +55,6 @@ package org.mineap.nicovideo4as {
          * 多段階認証
          */
         public static const MULTI_FACTOR_AUTHENTICATION_URL: String = "https://account.nicovideo.jp/mfa";
-
-        /**
-         * ニコニコ動画のログアウトURLです。
-         */
-        public static const LOGOUT_URL: String = "https://secure.nicovideo.jp/secure/logout";
 
         /**
          * ニコニコ動画へのログインに失敗した際に返されるメッセージです。
@@ -178,21 +172,11 @@ package org.mineap.nicovideo4as {
                 return;
             }
 
-            this._logoutLoader = new URLLoader();
-
-            this._logoutLoader.addEventListener(HTTPStatusEvent.HTTP_RESPONSE_STATUS, logoutCompleteHandler);
-            this._logoutLoader.addEventListener(IOErrorEvent.IO_ERROR, logoutCompleteHandler);
-
-            this._logoutLoader.load(new URLRequest(LOGOUT_URL));
+            // ログアウト用のサーバー(secure.nicovideo.jp)は廃止されたため、通信せずに完了とする
+            logoutComplete();
         }
 
-        /**
-         *
-         * @param event
-         *
-         */
-        private function logoutCompleteHandler(event: Event): void {
-            trace(event);
+        private function logoutComplete(): void {
             if (this._isRetry) {
                 trace("ログインリトライ");
                 if (_loginRequest != null) {
@@ -213,7 +197,7 @@ package org.mineap.nicovideo4as {
          *
          */
         private function timerEventHandler(event: Event): void {
-            login(String(this._loginRequest.data.mail), String(this._loginRequest.data.password), this._otp, this._deviceName, this._url, false);
+            login(this._user, this._password, this._otp, this._deviceName, this._url, false);
         }
 
         /**
@@ -382,13 +366,6 @@ package org.mineap.nicovideo4as {
             try {
                 if (this._loginLoader != null) {
                     this._loginLoader.close();
-                }
-            } catch (error: Error) {
-                trace(error.getStackTrace());
-            }
-            try {
-                if (this._logoutLoader != null) {
-                    this._logoutLoader.close();
                 }
             } catch (error: Error) {
                 trace(error.getStackTrace());
