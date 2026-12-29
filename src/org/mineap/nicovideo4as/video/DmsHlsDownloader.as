@@ -3,6 +3,7 @@ package org.mineap.nicovideo4as.video {
 import flash.events.ErrorEvent;
 import flash.events.Event;
 import flash.events.EventDispatcher;
+import flash.events.HTTPStatusEvent;
 import flash.events.IOErrorEvent;
 import flash.events.ProgressEvent;
 import flash.events.SecurityErrorEvent;
@@ -10,6 +11,7 @@ import flash.filesystem.File;
 import flash.filesystem.FileMode;
 import flash.filesystem.FileStream;
 import flash.net.URLRequest;
+import flash.net.URLRequestHeader;
 import flash.net.URLStream;
 import flash.utils.ByteArray;
 import flash.utils.Dictionary;
@@ -37,6 +39,12 @@ public class DmsHlsDownloader extends EventDispatcher {
     public static const ERROR:     String = "DmsHlsError";
 
     private static const MAX_PARALLEL: int = 8;
+
+    /** 取得に失敗したときに、取得し直す回数。1秒・2秒・4秒の間隔を空ける */
+    private static const MAX_RETRY: int = 3;
+
+    /** この時間(ミリ秒)データが届かなければ、通信が止まったとみなす */
+    private static const STALL_TIME: int = 10000;
 
     /** 復号待ちのセグメントを含めて、メモリに置く最大数。復号より取得が速いときに増え続けないようにする */
     private static const MAX_BUFFERED: int = 24;
@@ -77,7 +85,7 @@ public class DmsHlsDownloader extends EventDispatcher {
     private var _nextLoadIdx:   int = 0;     // ここから後ろを先に取得し、無くなったら先頭に戻る
     private var _queue:         Array = [];  // 取得を始めたが処理が終わっていない _jobs の番号。この順に処理する
     private var _doneCount:     int = 0;
-    private var _streams:       Dictionary = new Dictionary();  // 取得中の URLStream
+    private var _streams:       Dictionary = new Dictionary();  // 取得中の URLStream と、再試行を待っているもの {timeoutId}
     private var _buffers:       Dictionary = new Dictionary();  // _jobs の番号 -> 取得済みの ByteArray
 
     private var _partFile:      File;
@@ -499,10 +507,12 @@ public class DmsHlsDownloader extends EventDispatcher {
     }
 
     private function closeStreams(): void {
-        for (var stream: Object in _streams) {
-            try {
-                URLStream(stream).close();
-            } catch (e: Error) {}
+        for (var key: Object in _streams) {
+            if (key is URLStream) {
+                closeStream(URLStream(key));
+            } else {
+                clearTimeout(key.timeoutId);
+            }
         }
         _streams = new Dictionary();
         _buffers = new Dictionary();
@@ -541,23 +551,75 @@ public class DmsHlsDownloader extends EventDispatcher {
 
     // ---- Utilities ----
 
-    private function fetch(url: String, onLoaded: Function): void {
+    /** url を取得する。通信の失敗や停止は一時的なことが多いので、間隔を空けて MAX_RETRY 回まで取得し直す */
+    private function fetch(url: String, onLoaded: Function, retryCount: int = 0): void {
         var stream: URLStream = new URLStream();
-        _streams[stream] = true;
-        stream.addEventListener(Event.COMPLETE, function(e: Event): void {
+        var status: int = 0;
+        var contentLength: Number = 0;
+        var timerId: uint;
+        var onError: Function = function(message: String): void {
             if (_streams[stream] == null) return; // 途中でやめた
+            clearTimeout(timerId);
+            delete _streams[stream];
+            closeStream(stream);
+            message = "取得失敗 " + url.substring(0, 80) + ": " + message;
+            if (retryCount >= MAX_RETRY) {
+                fail(message);
+                return;
+            }
+            log(message + " (再試行 " + (retryCount + 1) + "/" + MAX_RETRY + ")");
+            // 待っている間も取得中として数え、中止したときに一緒に取り消す
+            var waiting: Object = {};
+            waiting.timeoutId = setTimeout(function(): void {
+                delete _streams[waiting];
+                fetch(url, onLoaded, retryCount + 1);
+            }, 1000 << retryCount);
+            _streams[waiting] = true;
+        };
+        // 応答が止まったまま、エラーにならないことがある
+        var watch: Function = function(e: Event = null): void {
+            clearTimeout(timerId);
+            if (_streams[stream] == null) return;
+            timerId = setTimeout(onError, STALL_TIME, "応答がありません");
+        };
+        var onErrorEvent: Function = function(e: ErrorEvent): void {
+            onError(e.text);
+        };
+        _streams[stream] = true;
+        stream.addEventListener(HTTPStatusEvent.HTTP_RESPONSE_STATUS, function(e: HTTPStatusEvent): void {
+            status = e.status;
+            for each (var header: URLRequestHeader in e.responseHeaders) {
+                if (header.name.toLowerCase() == "content-length") contentLength = Number(header.value);
+            }
+        });
+        stream.addEventListener(ProgressEvent.PROGRESS, watch);
+        stream.addEventListener(Event.COMPLETE, function(e: Event): void {
+            clearTimeout(timerId);
+            if (_streams[stream] == null) return;
+            // エラーの応答や途中で切れた応答でも、COMPLETE になることがある
+            if (status >= 400) {
+                onError("HTTP " + status);
+                return;
+            }
+            if (stream.bytesAvailable < contentLength) {
+                onError("途中で切れました " + stream.bytesAvailable + "/" + contentLength);
+                return;
+            }
             var data: ByteArray = new ByteArray();
             stream.readBytes(data);
             delete _streams[stream];
             guard(onLoaded, data);
         });
-        var onError: Function = function(e: ErrorEvent): void {
-            if (_streams[stream] == null) return;
-            fail("取得失敗 " + url.substring(0, 80) + ": " + e.text);
-        };
-        stream.addEventListener(IOErrorEvent.IO_ERROR, onError);
-        stream.addEventListener(SecurityErrorEvent.SECURITY_ERROR, onError);
+        stream.addEventListener(IOErrorEvent.IO_ERROR, onErrorEvent);
+        stream.addEventListener(SecurityErrorEvent.SECURITY_ERROR, onErrorEvent);
+        watch();
         stream.load(new URLRequest(url));
+    }
+
+    private static function closeStream(stream: URLStream): void {
+        try {
+            stream.close();
+        } catch (e: Error) {}
     }
 
     private function toText(data: ByteArray): String {
