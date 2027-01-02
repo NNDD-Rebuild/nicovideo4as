@@ -46,12 +46,12 @@ package org.mineap.nicovideo4as {
 
         /**
          * user_session でログイン済みのとき、DMS(動画配信)用に別途取得したゲストの動画情報。
-         * CDN の再生リストは domand_bid Cookie が無いと 403 になり、この Cookie は AIR の Cookie 管理を使うリクエスト
-         * (= user_session を手動で付けられないリクエスト)でしか保存できない。そのため DMS セッションはゲスト用キーで作る。
+         * ふだんはログイン側の情報を使い、それで配信を始められなかったとき (useGuestForDms) だけ、こちらを使う。
          */
         private var _dmsJson: Object = null;
         private var _dmsActionTrackId: String = "";
         private var _loadingDmsGuest: Boolean = false;
+        private var _isDmsGuest: Boolean = false;
 
         /** 直近のHTTPレスポンスステータス */
         private var _httpStatus: int = 0;
@@ -224,6 +224,8 @@ package org.mineap.nicovideo4as {
                 var guestObj: Object = createJsonObject(String(this._data));
                 if (guestObj != null && guestObj.media != null && guestObj.media.domand != null) {
                     this._dmsJson = guestObj;
+                    // ログイン側に配信の情報が無ければ、ゲストの情報を使う
+                    this._isDmsGuest = this._jsonObj.media == null || this._jsonObj.media.domand == null;
                 }
                 dispatchEvent(new Event(WATCH_SUCCESS));
                 return;
@@ -358,14 +360,26 @@ package org.mineap.nicovideo4as {
             return src.media.domand != null;
         }
 
-        /** DMS の情報源。user_session でログイン済みのときは、DMS 用に取得したゲストの動画情報。 */
+        /** DMS の情報源 */
         private function get dmsSource(): Object {
-            return this._dmsJson != null ? this._dmsJson : this._jsonObj;
+            return this._isDmsGuest ? this._dmsJson : this._jsonObj;
+        }
+
+        /**
+         * ログイン側の情報で配信を始められなかったときに呼ぶと、ゲストの情報に切り替えます。
+         * @return 切り替えたら true。ゲストの情報が無いか、切り替え済みなら false
+         */
+        public function useGuestForDms(): Boolean {
+            if (this._isDmsGuest || this._dmsJson == null) {
+                return false;
+            }
+            this._isDmsGuest = true;
+            return true;
         }
 
         /** DMS 用の情報をゲストの動画情報から取っているか(画質はゲスト相当になる) */
         public function get dmsFromGuest(): Boolean {
-            return this._dmsJson != null;
+            return this._isDmsGuest;
         }
 
         /** nvapi DMS セッション用アクセスキー */
@@ -429,7 +443,7 @@ package org.mineap.nicovideo4as {
          * watch API に送ったものと同じ値を使う (別の値だと INVALID_PARAMETER になる)。
          */
         public function get watchTrackId(): String {
-            if (this._dmsJson != null) return this._dmsActionTrackId;
+            if (this._isDmsGuest) return this._dmsActionTrackId;
             if (this._actionTrackId != "") return this._actionTrackId;
             if (_jsonObj == null || _jsonObj.client == null) return null;
             return String(_jsonObj.client.watchTrackId);

@@ -57,6 +57,9 @@ public class DmsHlsDownloader extends EventDispatcher {
 
     private var _outputPath: String;
 
+    /** CDN への視聴許可の Cookie (ApiDmsAccess.domandCookie)。null のときは AIR が管理している Cookie を使う */
+    public var cookie: String = null;
+
     public function get outputPath(): String { return _outputPath; }
 
     /** 映像と音声の結合に使う ffmpeg。null なら ffmpeg を使わずに結合する */
@@ -613,7 +616,13 @@ public class DmsHlsDownloader extends EventDispatcher {
         stream.addEventListener(IOErrorEvent.IO_ERROR, onErrorEvent);
         stream.addEventListener(SecurityErrorEvent.SECURITY_ERROR, onErrorEvent);
         watch();
-        stream.load(new URLRequest(url));
+        var request: URLRequest = new URLRequest(url);
+        if (cookie != null && /^https:\/\/[a-z0-9.\-]+\.nicovideo\.jp\//.test(url)) {
+            // AIR は manageCookies が true だと、手動で付けた Cookie を送らない
+            request.manageCookies = false;
+            request.requestHeaders = [new URLRequestHeader("Cookie", cookie)];
+        }
+        stream.load(request);
     }
 
     private static function closeStream(stream: URLStream): void {
