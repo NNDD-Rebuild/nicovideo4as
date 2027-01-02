@@ -8,11 +8,10 @@ import flash.events.IOErrorEvent;
 import flash.events.ProgressEvent;
 import flash.events.SecurityErrorEvent;
 import flash.filesystem.File;
-import flash.filesystem.FileMode;
-import flash.filesystem.FileStream;
 import flash.net.URLRequest;
 import flash.net.URLRequestHeader;
 import flash.net.URLStream;
+import flash.system.System;
 import flash.utils.ByteArray;
 import flash.utils.Dictionary;
 import flash.utils.clearTimeout;
@@ -28,7 +27,7 @@ import flash.utils.setTimeout;
  * MP4 へ書き込む(Mp4Muxer。ffmpeg を指定したときは FfmpegMuxer)。映像と音声を交互に並べるため、取得も交互に行う。
  *
  * Events dispatched:
- *   COMPLETE  - 完了、outputPath に MP4 が書かれた(discardMp4() を呼んだときを除く)
+ *   COMPLETE  - 完了、outputPath に MP4 が書かれた(isMp4Ready が false のときを除く)
  *   PROGRESS  - セグメント進捗 (ProgressEvent: bytesLoaded=current, bytesTotal=total)
  *   ERROR     - 失敗 (ErrorEvent: text にメッセージ)
  */
@@ -55,6 +54,18 @@ public class DmsHlsDownloader extends EventDispatcher {
     /** 1回の復号で進めるブロック数(32KB) */
     private static const DECRYPT_BLOCKS: int = 2048;
 
+    /**
+     * FLV のデータを続けて渡す最大の大きさ(バイト)。受け取った側は再生が終わるまでメモリに置くので、
+     * 長い動画や画質の高い動画で、32bit のアプリが使えるメモリ(2GB)を超えないようにする
+     */
+    private static const MAX_FLV_BYTES: Number = 300 * 1024 * 1024;
+
+    /**
+     * この大きさ(バイト)を処理するごとに、不要になったメモリの回収を促す。
+     * 受信に使ったデータは、自動ではなかなか回収されずにたまっていく
+     */
+    private static const GC_BYTES: int = 64 * 1024 * 1024;
+
     private var _outputPath: String;
 
     /** CDN への視聴許可の Cookie (ApiDmsAccess.domandCookie)。null のときは AIR が管理している Cookie を使う */
@@ -70,6 +81,7 @@ public class DmsHlsDownloader extends EventDispatcher {
      * function(data: ByteArray, seconds: Number, isLast: Boolean): void
      *   data: 前回の続き(呼び出しの後で消去する), seconds: ここまでの時刻(秒), isLast: 動画の終わりまで渡したか
      * 初めは動画の先頭から渡す。restartFlv() を呼ぶと、その位置から渡し直す。
+     * 渡した大きさが MAX_FLV_BYTES に達すると、動画の途中でも渡すのをやめる(isFlvPaused)。
      * FLV にできない形式の動画では呼ばれない。
      */
     public var flvCallback: Function = null;
@@ -93,18 +105,20 @@ public class DmsHlsDownloader extends EventDispatcher {
 
     private var _partFile:      File;
     private var _muxer:         IMp4Muxer;
+    private var _nextMp4Idx:    int = 0;     // FLV も作るときに、次に MP4 の索引へ追加する _jobs の番号
     private var _isMp4Discarded: Boolean = false;
+    private var _isMp4Ready:    Boolean = false;
     private var _isCompleted:   Boolean = false;
 
     // FLV
     private var _inits:         Array = [];
     private var _flvMuxer:      FlvMuxer;
     private var _nextFlvIdx:    int = 0;     // 次に FLV にする _jobs の番号
-    private var _cacheFile:     File;        // 復号済みのセグメント。シークのたびに途中から FLV を作り直すために置く
-    private var _cache:         FileStream;
-    private var _cacheSize:     Number = 0;
+    private var _flvBytes:      Number = 0;  // 最後に渡し始めてから渡した大きさ
+    private var _store:         Mp4Muxer;    // 復号済みのセグメントの置き場所。シークのたびに途中から FLV を作り直すために使い、最後に MP4 に仕上げる
     private var _decryptor:     AesCbcDecryptor;
     private var _decrypted:     ByteArray;
+    private var _garbageBytes:  int = 0;     // 最後に回収を促してから処理した大きさ
     private var _timeoutId:     uint = 0;
     private var _isFinished:    Boolean = false;
 
@@ -113,7 +127,6 @@ public class DmsHlsDownloader extends EventDispatcher {
         _outputPath = saveDir.nativePath + "\\" + fileName + ".mp4";
         // 途中のファイルを完成した動画と間違えないように、終わるまで別の名前にする
         _partFile = new File(_outputPath + ".part");
-        _cacheFile = new File(_outputPath + ".cache");
 
         fetch(masterUrl, function(data: ByteArray): void {
             parseMaster(toText(data), masterUrl);
@@ -131,30 +144,33 @@ public class DmsHlsDownloader extends EventDispatcher {
         deleteFile(_partFile);
     }
 
+    /** COMPLETE の後で、outputPath に MP4 ができているかどうか */
+    public function get isMp4Ready(): Boolean {
+        return _isMp4Ready;
+    }
+
+    /** 渡した大きさが上限に達して、FLV のデータを渡すのをやめているかどうか。restartFlv() を呼ぶと、また渡し始める */
+    public function get isFlvPaused(): Boolean {
+        return _flvBytes >= MAX_FLV_BYTES;
+    }
+
     /**
-     * MP4 の書き出しをやめて、FLV のデータだけを flvCallback へ渡す。
-     * 再生を FLV で始めた後は MP4 を使わないので、処理とディスクの使用を減らすために呼ぶ。
-     * このときも最後まで取得すると COMPLETE を通知するが、outputPath のファイルはできない。
+     * MP4 に仕上げるのをあきらめて、FLV のデータだけを flvCallback へ渡す。
      * COMPLETE の後も restartFlv() を使えるように取得済みのデータを残すので、使い終わったら cancel() を呼ぶ。
      */
-    public function discardMp4(): void {
-        if (_flvMuxer == null || _muxer == null) {
-            return;
-        }
+    private function discardMp4(error: Error): void {
+        log("MP4 を作れません: " + error.message);
         _isMp4Discarded = true;
-        _muxer.close();
-        _muxer = null;
-        deleteFile(_partFile);
     }
 
     /**
      * 指定した時刻を含むセグメントから、FLV のデータを新しく渡し直す。取得していなければ、そこから先を優先して取得する。
-     * 残りの部分は、終わりまで取得した後に先頭へ戻って取得する。discardMp4() の後でだけ使える。
+     * 残りの部分は、終わりまで取得した後に先頭へ戻って取得する。
      *
      * @return FLV のデータが始まる時刻(秒)。使えないときは負の値
      */
     public function restartFlv(seconds: Number): Number {
-        if (_isFinished || !_isMp4Discarded) {
+        if (_isFinished || _flvMuxer == null) {
             return -1;
         }
         var index: int = 0;
@@ -169,6 +185,7 @@ public class DmsHlsDownloader extends EventDispatcher {
             }
         }
         _nextFlvIdx = i;
+        _flvBytes = 0;
         _flvMuxer = new FlvMuxer(_inits, duration);
 
         // 取得中のものはやめて、新しい位置から取得し直す
@@ -307,11 +324,10 @@ public class DmsHlsDownloader extends EventDispatcher {
         }
         _muxer = (ffmpeg != null) ? new FfmpegMuxer(ffmpeg, _partFile, _inits) : new Mp4Muxer(_partFile, _inits);
         log("結合方法: " + (ffmpeg != null ? ffmpeg.nativePath : "標準"));
-        if (flvCallback != null) {
+        if (flvCallback != null && _muxer is Mp4Muxer) {
             try {
                 _flvMuxer = new FlvMuxer(_inits, duration);
-                _cache = new FileStream();
-                _cache.open(_cacheFile, FileMode.UPDATE);
+                _store = Mp4Muxer(_muxer);
             } catch (e: Error) {
                 log("取得の途中では再生できません: " + e.message);
                 _flvMuxer = null;
@@ -376,7 +392,7 @@ public class DmsHlsDownloader extends EventDispatcher {
                 scheduleProcess();
                 return;
             }
-            if (sendNextFlv()) {
+            if (sendNextFlv() || indexNextMp4()) {
                 continue;
             }
             if (_queue.length == 0) {
@@ -408,10 +424,19 @@ public class DmsHlsDownloader extends EventDispatcher {
                 _decryptor = null;
                 _decrypted = null;
             }
-            if (_muxer != null) _muxer.addSegment(job.track, data);
-            if (_flvMuxer != null) writeCache(job, data);
+            if (_flvMuxer != null) {
+                job.position = _store.store(data);
+                job.length = data.length;
+            } else {
+                _muxer.addSegment(job.track, data);
+            }
+            _garbageBytes += data.length;
             data.clear();
             delete _buffers[jobIdx];
+            if (_garbageBytes >= GC_BYTES) {
+                _garbageBytes = 0;
+                System.gc();
+            }
             job.isDone = true;
             _queue.shift();
             loadSegments();
@@ -425,36 +450,52 @@ public class DmsHlsDownloader extends EventDispatcher {
             return;
         }
         _isCompleted = true;
-        if (_muxer == null) {
+        if (_isMp4Discarded) {
             onFinished();
             return;
         }
-        _muxer.finish(function(error: String): void {
-            guard(onMuxed, error);
-        });
+        try {
+            _muxer.finish(function(error: String): void {
+                guard(onMuxed, error);
+            });
+        } catch (e: Error) {
+            if (_store == null) throw e;
+            discardMp4(e);
+            onFinished();
+        }
     }
 
-    private function writeCache(job: Object, data: ByteArray): void {
-        job.cachePosition = _cacheSize;
-        job.cacheLength = data.length;
-        _cache.position = _cacheSize;
-        _cache.writeBytes(data);
-        _cacheSize += data.length;
+    /**
+     * FLV も作るときに、次のセグメントを MP4 の索引に追加する。シークすると取得の順番が変わるので、先頭から順に追加できるのを待つ。
+     * まだ取得していないか、終わりまで追加していれば false
+     */
+    private function indexNextMp4(): Boolean {
+        if (_store == null || _isMp4Discarded || _nextMp4Idx >= _jobs.length || !_jobs[_nextMp4Idx].isDone) {
+            return false;
+        }
+        var job: Object = _jobs[_nextMp4Idx++];
+        var segment: ByteArray = _store.load(job.position, job.length);
+        try {
+            _store.addStored(job.track, segment, job.position);
+        } catch (e: Error) {
+            discardMp4(e);
+        }
+        segment.clear();
+        return true;
     }
 
-    /** 次のセグメントを FLV にして渡す。まだ取得していないか、終わりまで渡していれば false */
+    /** 次のセグメントを FLV にして渡す。まだ取得していないか、終わりか上限まで渡していれば false */
     private function sendNextFlv(): Boolean {
-        if (_flvMuxer == null || _nextFlvIdx >= _jobs.length || !_jobs[_nextFlvIdx].isDone) {
+        if (_flvMuxer == null || isFlvPaused || _nextFlvIdx >= _jobs.length || !_jobs[_nextFlvIdx].isDone) {
             return false;
         }
         var job: Object = _jobs[_nextFlvIdx++];
-        var segment: ByteArray = new ByteArray();
-        _cache.position = job.cachePosition;
-        _cache.readBytes(segment, 0, job.cacheLength);
+        var segment: ByteArray = _store.load(job.position, job.length);
         var isLast: Boolean = _nextFlvIdx == _jobs.length;
         var data: ByteArray = _flvMuxer.addSegment(job.track, segment);
         if (isLast) data.writeBytes(_flvMuxer.finish());
         segment.clear();
+        _flvBytes += data.length;
         if (flvCallback != null) flvCallback(data, _flvMuxer.seconds, isLast);
         data.clear();
         return true;
@@ -476,6 +517,7 @@ public class DmsHlsDownloader extends EventDispatcher {
         }
         _muxer = null;
         _partFile.moveTo(new File(_outputPath), true);
+        _isMp4Ready = true;
         onFinished();
     }
 
@@ -502,11 +544,7 @@ public class DmsHlsDownloader extends EventDispatcher {
             _muxer = null;
         }
         _flvMuxer = null;
-        if (_cache != null) {
-            _cache.close();
-            _cache = null;
-            deleteFile(_cacheFile);
-        }
+        _store = null;
     }
 
     private function closeStreams(): void {

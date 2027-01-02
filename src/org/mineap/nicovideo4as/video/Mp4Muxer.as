@@ -9,6 +9,9 @@ import flash.utils.ByteArray;
  * 映像と音声に分かれた断片化 MP4 (CMAF) を、1本の通常の MP4 にまとめる。再圧縮はしない。
  *
  * セグメントの中身は addSegment() のたびにファイルへ書き、最後に finish() で索引(moov)を書く。
+ *
+ * 取得の途中で再生するときは、代わりに store() と addStored() を使う。store() は、届いた順にセグメントをそのまま書く。
+ * 後から load() で読み直せるので、途中のデータを別のファイルに置かなくて済む。索引には、その中にある映像と音声の位置を書く。
  */
 public class Mp4Muxer implements IMp4Muxer {
 
@@ -27,6 +30,8 @@ public class Mp4Muxer implements IMp4Muxer {
         }
         _file = file;
         _output.open(file, FileMode.WRITE);
+        _output.close();
+        _output.open(file, FileMode.UPDATE); // load() で読めるようにする
 
         var brands: ByteArray = new ByteArray();
         brands.writeMultiByte("isom", "iso-8859-1");
@@ -42,6 +47,26 @@ public class Mp4Muxer implements IMp4Muxer {
 
     public function addSegment(trackIndex: int, data: ByteArray): void {
         _tracks[trackIndex].addSegment(data, write);
+    }
+
+    /** セグメントをそのまま書き、書いた位置を返す。順番は問わない */
+    public function store(data: ByteArray): Number {
+        return write(data);
+    }
+
+    /** store() で書いたデータを読む */
+    public function load(position: Number, length: uint): ByteArray {
+        var data: ByteArray = new ByteArray();
+        _output.position = position;
+        _output.readBytes(data, 0, length);
+        return data;
+    }
+
+    /** store() で position に書いたセグメントを、索引に追加する。トラックごとに先頭から順に呼ぶ */
+    public function addStored(trackIndex: int, data: ByteArray, position: Number): void {
+        _tracks[trackIndex].addSegment(data, function(data: ByteArray, offset: uint, length: uint): Number {
+            return position + offset;
+        });
     }
 
     public function finish(onFinished: Function): void {
@@ -84,6 +109,7 @@ public class Mp4Muxer implements IMp4Muxer {
 
     private function write(data: ByteArray, offset: uint = 0, length: uint = 0): Number {
         var position: Number = _position;
+        _output.position = position;
         _output.writeBytes(data, offset, length);
         _position += (length == 0) ? data.length - offset : length;
         return position;
